@@ -98,7 +98,7 @@ def playback_url(master_url: str, playlist_text: str) -> str:
 
 
 class LiveBarnClient:
-    """Authenticate once, cache the DPoP-bound token, and call playback APIs."""
+    """Authenticate and call LiveBarn's device-based streaming APIs."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -106,6 +106,7 @@ class LiveBarnClient:
         self.key: ec.EllipticCurvePrivateKey | None = None
         self.access_token = ""
         self.user_id = ""
+        self.device_id = ""
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute(
@@ -121,6 +122,28 @@ class LiveBarnClient:
             """
         )
         conn.commit()
+
+    def _get_device_id(self) -> str:
+        """Return a persistent device ID for this LiveBarnScrape installation."""
+        with sqlite3.connect(self.db_path, timeout=3) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS livebarn_device (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    device_id TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO livebarn_device (id, device_id) VALUES (1, ?)",
+                (str(uuid.uuid4()),),
+            )
+            row = conn.execute(
+                "SELECT device_id FROM livebarn_device WHERE id = 1"
+            ).fetchone()
+            conn.commit()
+        self.device_id = str(row[0])
+        return self.device_id
 
     def _load_cached_session(self, credentials: dict[str, str]) -> bool:
         with sqlite3.connect(self.db_path, timeout=3) as conn:
@@ -208,9 +231,24 @@ class LiveBarnClient:
             headers=self._headers("GET", url),
             timeout=30,
         )
+        return self._decode_api_response(response, path)
+
+    @staticmethod
+    def _decode_api_response(response, path: str):
         if not response.ok:
+            detail = ""
+            try:
+                data = response.json()
+                error = data.get("error_description") or data.get("error")
+                code = data.get("code")
+                if error:
+                    detail = f": {error}"
+                if code:
+                    detail += f" (code {code})"
+            except (ValueError, AttributeError):
+                pass
             raise LiveBarnError(
-                f"LiveBarn API request failed ({response.status_code}) for {path}"
+                f"LiveBarn API request failed ({response.status_code}) for {path}{detail}"
             )
         try:
             return response.json()
@@ -261,7 +299,7 @@ class LiveBarnClient:
                 "grant_type": "authorization_code",
                 "code": code,
                 "redirect_uri": REDIRECT_URL,
-                "device_id": str(uuid.uuid4()),
+                "device_id": self._get_device_id(),
             },
             timeout=30,
         )
@@ -374,13 +412,43 @@ class LiveBarnClient:
     ) -> str:
         """Prefer the signed top-level HLS URL used by the original player path."""
         await self.authenticate(credentials)
-        params: dict[str, object] = {"feedModeId": feed_mode_id}
+        path = (
+            f"/surface/streaming/live/surfaceid/{surface_id}"
+            f"/feedmodeid/{feed_mode_id}"
+        )
+        url = f"{API_ROOT}{path}"
+        params: dict[str, str] = {}
         if pin:
             params["code"] = pin
-        live = self._api_get(
-            f"/surface/akamai/surfaceid/{surface_id}",
-            **params,
+        device_id = self._get_device_id()
+        check_path = "/surface/streaming/check"
+        check_url = f"{API_ROOT}{check_path}"
+        check_response = self.session.post(
+            check_url,
+            headers=self._headers("POST", check_url),
+            json={"deviceId": device_id},
+            timeout=30,
         )
+        status = self._decode_api_response(check_response, check_path)
+        has_token = status.get("hasStreamingToken", False)
+        if not has_token and not status.get("newStreamingSessionAllowed", False):
+            raise LiveBarnError(
+                "LiveBarn's concurrent streaming limit is reached by another device. "
+                "End that session in the LiveBarn player before tuning the DVR."
+            )
+        response = self.session.post(
+            url,
+            params=params or None,
+            headers={
+                **self._headers("POST", url),
+                "Content-Type": "application/json",
+                "X-Device-Name": "LiveBarnScrape",
+                "X-Device-Platform": "Web",
+            },
+            json={"deviceIdToCreate": device_id},
+            timeout=30,
+        )
+        live = self._decode_api_response(response, path)
         if live.get("privateSession"):
             if pin:
                 raise LiveBarnError("PIN code was rejected by LiveBarn")
@@ -406,6 +474,23 @@ class LiveBarnClient:
             timeout=30,
         )
         if not master_response.ok:
+            if master_response.status_code == 404:
+                try:
+                    modes = self._api_get(
+                        f"/surfaceactivefeedmode/surfaceid/{surface_id}"
+                    )
+                except LiveBarnError:
+                    modes = []
+                for surface in modes:
+                    if (
+                        surface.get("surfaceId") == surface_id
+                        and feed_mode_id not in surface.get("activeFeedModes", [])
+                    ):
+                        mode = {4: "pano", 5: "auto"}.get(feed_mode_id, str(feed_mode_id))
+                        raise LiveBarnError(
+                            f"Requested feed mode {mode} is unavailable: "
+                            "LiveBarn reports that this feed is currently inactive"
+                        )
             raise LiveBarnError(
                 f"LiveBarn playlist request failed ({master_response.status_code})"
             )

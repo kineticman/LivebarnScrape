@@ -1,0 +1,13 @@
+# Start with: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+services:
+  livebarn:
+    volumes:
+      - ./livebarn_manager.py:/app/livebarn_manager.py:ro
+      - ./livebarn_api.py:/app/livebarn_api.py:ro
+      - ./refresh_single.py:/app/refresh_single.py:ro
+      - ./build_catalog.py:/app/build_catalog.py:ro
+      - ./credential_store.py:/app/credential_store.py:ro
+      - ./hls_relay.py:/app/hls_relay.py:ro
+      - ./schedule_utils.py:/app/schedule_utils.py:ro
+      - ./schedule_providers:/app/schedule_providers:ro
+      - ./static:/app/static:ro

@@ -1,15 +1,23 @@
+import asyncio
 import base64
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-from livebarn_api import LiveBarnClient, create_dpop_proof, first_playlist_url, playback_url
+from livebarn_api import (
+    LiveBarnClient,
+    LiveBarnError,
+    create_dpop_proof,
+    first_playlist_url,
+    playback_url,
+)
 
 
 def decode_segment(value: str) -> bytes:
@@ -17,6 +25,46 @@ def decode_segment(value: str) -> bytes:
 
 
 class LiveBarnApiTests(unittest.TestCase):
+    def test_live_playback_reuses_token_at_session_limit(self):
+        for has_token, allowed in ((True, False), (False, True), (False, False)):
+            with self.subTest(has_token=has_token, allowed=allowed):
+                client = LiveBarnClient(Path("unused.db"))
+                client.authenticate = AsyncMock()
+                client._get_device_id = Mock(return_value="persistent-device")
+                client._headers = Mock(return_value={})
+                client.session = Mock()
+                status = Mock(ok=True)
+                status.json.return_value = {
+                    "hasStreamingToken": has_token,
+                    "newStreamingSessionAllowed": allowed,
+                }
+                live = Mock(ok=True)
+                live.json.return_value = {
+                    "url": "https://cdn.example/master.m3u8",
+                    "venueUuid": "venue", "streamName": "stream",
+                    "dns": "host", "streamingToken": "token",
+                }
+                client.session.post.side_effect = [status, live]
+                client.session.get.return_value = Mock(
+                    ok=True, url="https://cdn.example/master.m3u8",
+                    text="#EXTM3U\nvideo.m3u8\n",
+                )
+                call = client.get_live_playlist(871, 4, {}, pin="1234")
+                if not has_token and not allowed:
+                    with self.assertRaisesRegex(LiveBarnError, "another device"):
+                        asyncio.run(call)
+                    self.assertEqual(client.session.post.call_count, 1)
+                    client.session.get.assert_not_called()
+                    continue
+                self.assertEqual(asyncio.run(call), "https://cdn.example/video.m3u8")
+                check, stream = client.session.post.call_args_list
+                self.assertEqual(check.kwargs["json"], {"deviceId": "persistent-device"})
+                self.assertTrue(stream.args[0].endswith("/live/surfaceid/871/feedmodeid/4"))
+                self.assertEqual(stream.kwargs["json"], {
+                    "deviceIdToCreate": "persistent-device",
+                })
+                self.assertEqual(stream.kwargs["params"], {"code": "1234"})
+
     def test_dpop_proof_contains_request_and_valid_signature(self):
         key = ec.generate_private_key(ec.SECP256R1())
         proof = create_dpop_proof(

@@ -2,6 +2,15 @@
 
 A Docker-based application that creates a unified streaming interface for LiveBarn hockey rink cameras with EPG (Electronic Program Guide) integration from local ice rink schedules.
 
+## Development with bind mounts
+
+Use `docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d`
+to mount the Python source, providers, and static files into the container.
+After editing Python code, run `docker compose restart livebarn`; rebuild the
+image only when dependencies or the Dockerfile change. The persistent database
+continues to use `./data`. Use both Compose files again when recreating the
+container so the source mounts remain enabled.
+
 ## Features
 
 - 🎥 **Stream Management**: Browse and favorite LiveBarn venue streams
@@ -110,7 +119,7 @@ docker run -d \
 ```
 
 `latest` tracks the `main` branch. To pin a release, use its version tag instead,
-for example `ghcr.io/kineticman/livebarnscrape:v2.4.3`.
+for example `ghcr.io/kineticman/livebarnscrape:v2.4.4`.
 
 If you want to expose the app on a different host port (e.g. 8653):
 
@@ -273,6 +282,16 @@ Credentials can also be saved from the **LiveBarn Sign-in** card on the web admi
 Stream refreshes use LiveBarn's playback API through `curl-cffi`. The first sign-in uses a short browser-assisted Auth0 step because LiveBarn protects it with AWS WAF; its DPoP-bound access token is then cached in `/data/livebarn.db` for roughly 12 hours. Legacy accounts may first need to sign in successfully at `https://watch.livebarn.com` in a normal browser and complete any migration or CAPTCHA prompts shown there.
 
 Playback goes through `/proxy/<surface_id>`. When LiveBarn returns a signed Akamai master playlist, the proxy plays it with Streamlink. If only an unsigned child playlist is available, the proxy uses the built-in `curl-cffi` relay instead.
+
+Version 2.4.4 uses LiveBarn's device-based streaming API. The app automatically
+creates a `livebarn_device` table in the runtime database and persists one device
+ID across refreshes and restarts. It checks the account's streaming sessions
+before requesting playback and reuses its own device registration. If another
+device occupies the account's streaming slot, end that session in LiveBarn's
+player before tuning the DVR; the app does not automatically revoke other devices.
+When LiveBarn reports that a requested feed is inactive, select another available
+view (for example, Auto when Pano is inactive). No new environment variables are
+required.
 
 ### Port Mapping
 
